@@ -14,6 +14,8 @@
 #include <linux/of.h>
 #include <linux/regulator/consumer.h>
 
+#include <video/mipi_display.h>
+
 #include <drm/drm_mipi_dsi.h>
 #include <drm/drm_modes.h>
 #include <drm/drm_panel.h>
@@ -231,6 +233,32 @@ static inline struct ea8061s_ams498qv01 *to_ea8061s(struct drm_panel *panel)
 	return container_of(panel, struct ea8061s_ams498qv01, panel);
 }
 
+static void ea8061s_dcs_write_long_multi(struct mipi_dsi_multi_context *ctx,
+					 const void *data, size_t len)
+{
+	struct mipi_dsi_device *dsi = ctx->dsi;
+	struct mipi_dsi_msg msg = {
+		.channel = dsi->channel,
+		.type = MIPI_DSI_DCS_LONG_WRITE,
+		.tx_buf = data,
+		.tx_len = len,
+	};
+	ssize_t ret;
+
+	if (ctx->accum_err)
+		return;
+
+	if (dsi->mode_flags & MIPI_DSI_MODE_LPM)
+		msg.flags |= MIPI_DSI_MSG_USE_LPM;
+
+	ret = dsi->host->ops->transfer(dsi->host, &msg);
+	if (ret < 0) {
+		ctx->accum_err = ret;
+		dev_err(&dsi->dev, "sending long dcs data %*ph failed: %d\n",
+			(int)len, data, ctx->accum_err);
+	}
+}
+
 /* ------------------------------------------------------------------ */
 /* Helpers                                                              */
 /* ------------------------------------------------------------------ */
@@ -318,77 +346,52 @@ static void ea8061s_reset(struct ea8061s_ams498qv01 *ctx)
 
 static int ea8061s_init(struct ea8061s_ams498qv01 *ctx)
 {
-	/*
-	 * The bootloader already initialised the panel; re-sending the init
-	 * sequence shifts the gamma/ELVSS calibration and causes a green tint.
-	 * Skip it here — the full sequence is preserved below for reference and
-	 * can be re-enabled by removing this early return.
-	 */
-	return 0;
-
-	/* --- unreachable: bootloader has already run this --- */
-	{
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+	unsigned long saved_flags = ctx->dsi->mode_flags;
+	const u8 ba_cmd[] = { 0xBA, 0xC4 };
+	const u8 upd_cmd[] = { 0xF7, 0x03 };
 
 	/*
-	 * Common panel bring-up sequence, translated from
-	 * qcom,mdss-dsi-on-command in the downstream DTS.
+	 * Downstream sends the panel init sequence in HS mode with 2-byte
+	 * 0xBA/0xF7 commands framed as DCS Long Writes (0x39) and the 0xCA
+	 * gamma curve programmed before the first 0xF7 latch. Doing so avoids
+	 * the green tint on cold init and allows full blank/unblank recovery.
 	 */
+	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
 
 	/* Unlock level-1 test key */
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xF0, 0x5A, 0x5A);
 
-	/* Source slew rate */
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xBA, 0xC4);
+	/* Source slew rate (DCS Long Write 0x39) */
+	ea8061s_dcs_write_long_multi(&dsi_ctx, ba_cmd, sizeof(ba_cmd));
 
-	/* AID: default to minimum AOR (1.02% → 360-nit setting).
-	 * Use a literal buffer — write_seq_multi needs compile-time constants.
-	 */
+	/* 360-nit 2.2 default Gamma */
+	mipi_dsi_dcs_write_buffer_multi(&dsi_ctx, gamma_360nit,
+					sizeof(gamma_360nit));
+
+	/* AID: default to minimum AOR (1.02% → 360-nit setting) */
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xB2, 0x00, 0x00, 0x00, 0x0A);
 
-	/* Latch gamma + AID */
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xF7, 0x03);
+	/* ELVSS at 360-nit level */
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xB6, 0xCC, 0x87);
+
+	/* Latch gamma + AID (DCS Long Write 0x39) */
+	ea8061s_dcs_write_long_multi(&dsi_ctx, upd_cmd, sizeof(upd_cmd));
 
 	/* A-swire (ELVSS swire pin control) */
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xB8, 0x19, 0x00);
 
-	/* Sleep Out – panel requires ≥ 20 ms before further commands */
+	/* Sleep Out – panel requires >= 20 ms before further commands */
 	mipi_dsi_dcs_exit_sleep_mode_multi(&dsi_ctx);
 	mipi_dsi_msleep(&dsi_ctx, 20);
 
-	/* Lock level-1 test key; wait ≥ 120 ms for ELVSS to stabilise */
+	/* Lock level-1 test key; wait >= 120 ms for ELVSS to stabilise */
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xF0, 0xA5, 0xA5);
 	mipi_dsi_msleep(&dsi_ctx, 120);
 
-	if (dsi_ctx.accum_err)
-		return dsi_ctx.accum_err;
-
-	/*
-	 * Program initial brightness, ACL, and ELVSS with the test key
-	 * re-enabled.  ACL is off by default; ELVSS and AID are set to
-	 * the highest normal brightness step (360 nit).
-	 */
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xF0, 0x5A, 0x5A);
-
-	/* ACL off: 16-frame average, 50% start, don't-care duty */
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xB5,
-				     0x08, 0x7F, 0x0A, 0x00, 0x27);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x55, 0x00); /* ACL OFF */
-
-	/* ELVSS at 360-nit level (0xCC, 0x87 = entry 28). */
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xB6, 0xCC, 0x87);
-
-	/* Gamma payload */
-	mipi_dsi_dcs_write_buffer_multi(&dsi_ctx, gamma_360nit,
-					sizeof(gamma_360nit));
-
-	/* Latch */
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xF7, 0x03);
-
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xF0, 0xA5, 0xA5);
+	ctx->dsi->mode_flags = saved_flags;
 
 	return dsi_ctx.accum_err;
-	} /* end unreachable block */
 }
 
 /* ------------------------------------------------------------------ */
@@ -404,38 +407,24 @@ static int ea8061s_prepare(struct drm_panel *panel)
 	if (ctx->prepared)
 		return 0;
 
-	/*
-	 * The bootloader has already powered the panel, run the reset
-	 * sequence, and sent the full init command stream.  Re-doing any
-	 * of that here (regulators, reset GPIO, init DSI commands) corrupts
-	 * the gamma/ELVSS state and causes a green tint.  Trust the
-	 * bootloader and skip straight to "prepared".
-	 *
-	 * The full power-on + init sequence is preserved in ea8061s_init()
-	 * and ea8061s_reset() for use after the first proper panel-off cycle.
-	 */
-	ctx->prepared = true;
-	return 0;
-
-	/* --- unreachable on first boot: bootloader already did this --- */
-	{
-	/* Power: bring up VDDIO first, then VDD */
-	ret = regulator_enable(ctx->vddio);
-	if (ret) {
-		dev_err(dev, "Failed to enable vddio: %d\n", ret);
-		return ret;
+	/* Power: bring up optional VDDIO first, then VDD */
+	if (ctx->vddio) {
+		ret = regulator_enable(ctx->vddio);
+		if (ret) {
+			dev_err(dev, "Failed to enable vddio: %d\n", ret);
+			return ret;
+		}
 	}
 
-	ret = regulator_enable(ctx->vdd);
-	if (ret) {
-		dev_err(dev, "Failed to enable vdd: %d\n", ret);
-		goto err_vdd;
+	if (ctx->vdd) {
+		ret = regulator_enable(ctx->vdd);
+		if (ret) {
+			dev_err(dev, "Failed to enable vdd: %d\n", ret);
+			goto err_vdd;
+		}
 	}
 
-	/*
-	 * LCD enable GPIO (GPIO64 in downstream; already asserted by
-	 * bootloader but we drive it ourselves to be safe).
-	 */
+	/* LCD enable GPIO (GPIO64 in downstream) */
 	gpiod_set_value_cansleep(ctx->enable_gpio, 1);
 	usleep_range(100, 200);
 
@@ -459,11 +448,12 @@ static int ea8061s_prepare(struct drm_panel *panel)
 err_init:
 	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
 	gpiod_set_value_cansleep(ctx->enable_gpio, 0);
-	regulator_disable(ctx->vdd);
+	if (ctx->vdd)
+		regulator_disable(ctx->vdd);
 err_vdd:
-	regulator_disable(ctx->vddio);
+	if (ctx->vddio)
+		regulator_disable(ctx->vddio);
 	return ret;
-	} /* end unreachable block */
 }
 
 static int ea8061s_unprepare(struct drm_panel *panel)
@@ -482,8 +472,10 @@ static int ea8061s_unprepare(struct drm_panel *panel)
 	gpiod_set_value_cansleep(ctx->reset_gpio, 1);	/* phys low = reset asserted */
 	gpiod_set_value_cansleep(ctx->enable_gpio, 0);
 
-	regulator_disable(ctx->vdd);
-	regulator_disable(ctx->vddio);
+	if (ctx->vdd)
+		regulator_disable(ctx->vdd);
+	if (ctx->vddio)
+		regulator_disable(ctx->vddio);
 
 	ctx->prepared = false;
 	ctx->enabled  = false;
@@ -494,23 +486,21 @@ static int ea8061s_unprepare(struct drm_panel *panel)
 static int ea8061s_enable(struct drm_panel *panel)
 {
 	struct ea8061s_ams498qv01 *ctx = to_ea8061s(panel);
+	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+	unsigned long saved_flags = ctx->dsi->mode_flags;
 
 	if (ctx->enabled)
 		return 0;
 
-	/*
-	 * Bootloader already sent display-on (29h).  Skip it here to avoid
-	 * a spurious re-trigger that can stall the display engine.
-	 * Re-enable this once the panel survives a full off/on cycle:
-	 *
-	 *   struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
-	 *   mipi_dsi_dcs_set_display_on_multi(&dsi_ctx);
-	 *   if (dsi_ctx.accum_err) return dsi_ctx.accum_err;
-	 */
+	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+	mipi_dsi_dcs_set_display_on_multi(&dsi_ctx);
+	ctx->dsi->mode_flags = saved_flags;
+	if (dsi_ctx.accum_err)
+		return dsi_ctx.accum_err;
 
 	ctx->enabled = true;
 
-	/* Kick the backlight so it syncs with whatever the display engine has */
+	/* Sync panel brightness with the current backlight state */
 	if (ctx->backlight) {
 		ctx->backlight->props.state &= ~BL_CORE_FBBLANK;
 		backlight_update_status(ctx->backlight);

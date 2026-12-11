@@ -27,8 +27,9 @@
 #define IST3038B_REG_CHIPID		0x30
 #define IST3038B_WHOAMI			0x30380b
 
-#define IST3038C_HIB_ACCESS		(0x800B << 16)
+#define IST3038C_HIB_ACCESS		(0x800BU << 16)
 #define IST3038C_DIRECT_ACCESS		BIT(31)
+#define IST3038H_BURST_ACCESS		BIT(27)
 #define IST3038C_REG_CHIPID		(0x40001000 | IST3038C_DIRECT_ACCESS)
 #define IST3038C_REG_HIB_BASE		0x30000100
 #define IST3038C_REG_TOUCH_STATUS	(IST3038C_REG_HIB_BASE | IST3038C_HIB_ACCESS)
@@ -309,6 +310,7 @@ static int imagis_probe(struct i2c_client *i2c)
 		return -ENOMEM;
 
 	ts->client = i2c;
+	i2c_set_clientdata(i2c, ts);
 
 	ts->tdata = device_get_match_data(dev);
 	if (!ts->tdata) {
@@ -431,11 +433,17 @@ static const struct imagis_properties imagis_3038c_data = {
 	.protocol_b = true,
 };
 
+/*
+ * IST3038H only updates the HIB coordinate buffer when it is accessed with
+ * the burst-access bit set (downstream ist30xx_burst_read(..., bit_en=true)).
+ * A plain HIB read returns a stale value, so touches arrive without motion.
+ */
 static const struct imagis_properties imagis_3038h_data = {
 	.interrupt_msg_cmd = IST3038C_REG_INTR_MESSAGE,
-	.touch_coord_cmd = IST3038C_REG_TOUCH_COORD,
+	.touch_coord_cmd = IST3038C_REG_TOUCH_COORD | IST3038H_BURST_ACCESS,
 	.whoami_cmd = IST3038C_REG_CHIPID,
 	.whoami_val = IST3038H_WHOAMI,
+	.protocol_b = true,
 };
 
 static const struct of_device_id imagis_of_match[] = {

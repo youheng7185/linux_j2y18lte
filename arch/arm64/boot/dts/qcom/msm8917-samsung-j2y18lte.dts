@@ -15,8 +15,9 @@
 #include "msm8937-qdsp6.dtsi"
 
 / {
-	model = "Qualcomm Technologies, Inc. MSM8917";
-	compatible = "qcom,msm8917";
+	model = "Samsung Galaxy J2 Pro 2018 (j2y18lte)";
+	compatible = "samsung,j2y18lte", "qcom,msm8917";
+	chassis-type = "handset";
 
 	qcom,board-id = <8 0>;
 
@@ -71,6 +72,20 @@
 		tzapp@84300000 {
 			reg = <0x0 0x84300000 0x0 0x00d00000>;
 			no-map;
+		};
+
+		sec_debug_mem: sec-debug@85000000 {
+			reg = <0x0 0x85000000 0x0 0x01000000>;
+			no-map;
+		};
+
+		ramoops@86000000 {
+			compatible = "ramoops";
+			reg = <0x0 0x86000000 0x0 0x00100000>;
+			record-size = <0x40000>;
+			console-size = <0x40000>;
+			ftrace-size = <0x40000>;
+			pmsg-size = <0x40000>;
 		};
 
 		framebuffer_mem: memory@A8000000 {
@@ -285,6 +300,30 @@
 			function = LED_FUNCTION_TORCH;
 		};
 	};
+
+	front_flash_led: led-controller {
+		compatible = "kinetic,ktd2692";
+		ctrl-gpios = <&tlmm 40 GPIO_ACTIVE_HIGH>;
+		vin-supply = <&vph_pwr>;
+
+		led {
+			function = LED_FUNCTION_FLASH;
+			color = <LED_COLOR_ID_WHITE>;
+			led-max-microamp = <300000>;
+			flash-max-microamp = <1500000>;
+			flash-max-timeout-us = <1835000>;
+
+			pinctrl-0 = <&front_flash_default>;
+			pinctrl-names = "default";
+		};
+	};
+
+	vibrator {
+		compatible = "regulator-haptic";
+		haptic-supply = <&sm5703_ldo2>;
+		min-microvolt = <3300000>;
+		max-microvolt = <3300000>;
+	};
 };
 
 &tlmm {
@@ -450,6 +489,13 @@
 		bias-disable;
 	};
 
+	front_flash_default: front-flash-default-state {
+		pins = "gpio40";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
 };
 
 &blsp1_i2c3 {				/* 78b7000: confirm label */
@@ -506,6 +552,9 @@
 		pinctrl-0 = <&acc_int_default>;
 		vdd-supply = <&pm8937_l6>;
 		vddio-supply = <&pm8937_l6>;
+		mount-matrix = "-1",  "0",  "0",
+			        "0", "-1",  "0",
+			        "0",  "0", "-1";
 	};
 
 	/* Sensor 2: Sensortek STK3013 proximity sensor (same I2C bus as K2HH). */
